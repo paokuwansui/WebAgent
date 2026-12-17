@@ -9,6 +9,7 @@
     python cli_agent.py --new              # 全新会话：空 profile，不继承任何历史
     python cli_agent.py --no-persistent    # 关闭持久化：临时 profile，退出即删
     python cli_agent.py --headless --max-turns 30
+    python cli_agent.py --nogui --max-turns 30      # --nogui 与 --headless 同义
 
 内置指令：
     /new /clear   重置网页会话（并重新注入协议）
@@ -55,7 +56,9 @@ SHORT_FORMAT_HINT = (
     f"（格式要求：先输出 {CONTENT_START}说明{CONTENT_END}，"
     f"再输出 {PYTHON_START}\n{PYTHON_FENCE}\nPython 代码\n{CODE_FENCE}\n{PYTHON_END}，"
     "两个标记都必须出现，PYTHON 段没有代码就留空；"
-    "代码必须放在 ```python 代码块里（代码块会原样保留空格、缩进、*、_ 等字符，不要用 &nbsp; 代替缩进）"
+    "代码必须放在 ```python 代码块里（代码块会原样保留空格、缩进、*、_ 等字符，不要用 &nbsp; 代替缩进）；"
+    "注意 Python 代码块有长度上限，单段代码不要过长；程序很长或要写入的内容很长时，"
+    "必须拆成多段、分多轮完成（例如先创建文件，后续用追加模式分段写入），不要试图在一个代码块里写完）"
 )
 
 
@@ -82,6 +85,10 @@ def build_protocol(workspace: str = WORKSPACE_DIR, timeout: int = EXEC_TIMEOUT) 
         5. 如果代码里含大量反引号或特殊字符、担心代码块被破坏，可以把整段 Python 源码做 UTF-8 base64，在 PYTHON 段里写成 BASE64:<base64>（可换行），系统会自动解码。
         6. 任务没做完：CONTENT 写一句你正在做什么，PYTHON 写下一步代码。
         7. 任务做完了：CONTENT 写最终答复，PYTHON 段留空（两个标记仍然要写，否则视为格式错误）。
+        8. Python 代码块有长度上限，不是想写多长就写多长。单段代码要尽量精炼；程序很长、
+           或要把很长的文本写入文件时，必须拆成多段、分多轮完成：例如先用一段代码创建/覆盖文件，
+           之后每轮用追加模式（open(..., "a")）分段写入剩余内容，绝不要在一个代码块里一次性
+           塞入超长文本。代码块内只写纯 Python 代码，不要附加语言标签或网页界面提示文字。
         """
     ).strip()
 
@@ -177,14 +184,30 @@ def decode_nbsp(code: str) -> str:
     return _LEADING_NBSP_RE.sub(_replace_run, code)
 
 
+# 代码块围栏属于协议/语法标记，与界面语言无关；网页界面的语言标签和提示语
+# 由 agent_core 在提取 DOM 时按结构跳过，这里不再按文案做语言相关匹配。
+_FENCED_PYTHON_RE = re.compile(
+    r"```[ \t]*(?:python[0-9]?|py)[ \t]*\r?\n(.*?)```",
+    re.IGNORECASE | re.DOTALL,
+)
+_FENCED_PLAIN_RE = re.compile(r"```[ \t]*\r?\n(.*?)```", re.DOTALL)
+_OPENING_FENCE_RE = re.compile(
+    r"```[ \t]*(?:(?:python[0-9]?|py)[ \t]*)?\r?\n",
+    re.IGNORECASE,
+)
+
+
 def _extract_fenced_python(text: str) -> str:
-    fence = "```"
-    if fence not in (text or ""):
+    """从带围栏的文本里取出代码块内容，忽略围栏前后的说明文字"""
+    text = text or ""
+    if "```" not in text:
         return ""
-    for block in text.split(fence):
-        stripped = block.strip()
-        if stripped.startswith("python"):
-            return stripped[len("python"):].strip()
+    match = _FENCED_PYTHON_RE.search(text)
+    if match:
+        return match.group(1).strip("\n")
+    match = _FENCED_PLAIN_RE.search(text)
+    if match:
+        return match.group(1).strip("\n")
     return ""
 
 
@@ -193,15 +216,14 @@ def _strip_code_fence(block: str) -> str:
     text = (block or "").strip()
     if not text:
         return ""
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if lines and lines[0].strip().startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip().startswith("```"):
-            lines = lines[:-1]
-        return "\n".join(lines).strip("\n")
     fenced = _extract_fenced_python(text)
-    return fenced if fenced else text
+    if fenced:
+        return fenced
+    match = _OPENING_FENCE_RE.search(text)
+    if match:
+        # 只有开头围栏（缺少闭合围栏）：取围栏之后的内容
+        return text[match.end():].strip("\n")
+    return text
 
 
 def decode_code_transport(block: str) -> str:
@@ -388,7 +410,8 @@ def parse_args(argv=None):
                         help="全新开启会话：新建空的浏览器 profile，不继承任何登录态与历史")
     parser.add_argument("--no-persistent", dest="no_persistent", action="store_true",
                         help="关闭持久化登录：每次启动用临时 profile，退出即删除")
-    parser.add_argument("--headless", action="store_true", help="无头模式运行浏览器")
+    parser.add_argument("--headless", "--nogui", dest="headless", action="store_true",
+                        help="无头模式运行浏览器（--nogui 与其同义）")
     parser.add_argument("--max-turns", type=int, default=MAX_AGENT_TURNS,
                         help="单个用户请求内最多自动执行多少轮代码；0 表示不限制（默认不限制）")
     parser.add_argument("--timeout", type=int, default=EXEC_TIMEOUT,

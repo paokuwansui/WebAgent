@@ -63,6 +63,9 @@ REPAIR_TIMEOUT = 120
 # 文本连续多少轮（0.8s/轮）毫无变化就认为这一轮已经结束（防止“生成中”误判导致长时间空等）
 STALL_ROUNDS_JSON = 15
 STALL_ROUNDS_TEXT = 8
+# 生成标记仍在（例如残留的 aria-busy/加载动画）但正文长时间不变且没有可见停止按钮时，
+# 最多再等这么久就按已结束处理，避免页面状态误判导致永远不纠正格式。
+GEN_STALL_SECONDS = 15
 # 发送后多久还没出现新的回复节点，就判定这条消息没发出去（而不是傻等到 REPLY_TIMEOUT）
 NO_TURN_TIMEOUT = 25
 # 重发时发给模型的修正指令（缺信封）
@@ -72,9 +75,11 @@ ENVELOPE_REPAIR_PROMPT = (
     f'2. 【重要】把 JSON 对象放进一个 ```json 代码块里（代码块能原样保留空格、缩进、星号 *、下划线 _ 等字符，'
     f'避免被网页 Markdown 吞掉）；定界符放在代码块外面，除此之外不要写任何说明；\n'
     f'3. 字符串里必须转义：双引号写 \\"（反斜杠+引号），换行写 \\n，反斜杠写 \\\\——裸双引号会直接让 JSON 失效；\n'
-    f'4. 任何包含 Python/shell 代码、连续空格、星号、下划线、反引号的字符串，优先用 base64 字段传输，'
-    f'如 {{"name": "bash", "arguments": {{"command_b64": "<base64>"}}}}，网关会自动解码；\n'
-    f'5. 只汇报结论时 "type" 填 "message"，"tool_calls" 填 []；要调用工具时 "type" 填 "tool_calls"、"content" 填 null。'
+    f'4. 代码、命令、文件内容直接用普通 JSON 字符串并正确转义即可（JSON 在代码块里会原样保留，'
+    f'不需要为空格/星号/下划线改用 base64）；只有内容含三反引号或转义极易出错时才可用 *_b64 字段兜底；\n'
+    f'5. 代码块有长度上限：超长内容必须拆成多段、分多次工具调用完成（如先创建文件再分段追加），'
+    f'base64 不能绕过该上限；\n'
+    f'6. 只汇报结论时 "type" 填 "message"，"tool_calls" 填 []；要调用工具时 "type" 填 "tool_calls"、"content" 填 null。'
 )
 
 # Google AI Mode 把“文字+附件”混发当成搜索词时会回这些句子
@@ -90,7 +95,7 @@ REFUSAL_RETRY_PROMPT = (
     f"上一条回复是搜索引擎返回的“无法回答”提示，不是你真正的答案，请忽略它。\n"
     f"请不要触发网页搜索，直接依据上文的对话内容（如果上一轮有附件，请直接读取附件内容）重新作答。\n"
     f"仍然按协议用一个 JSON 对象回复：以 {START_TAG} 开头、{END_TAG} 结尾，把 JSON 对象放进一个 ```json 代码块里，"
-    f"定界符放在代码块外，除此之外不要有任何字符。"
+    f"定界符放在代码块外，除此之外不要有任何字符。代码块有长度上限，超长内容要分多段输出。"
 )
 
 # 网页搜索卡片 / 免责声明等噪声行（不是模型回答的一部分）
@@ -270,39 +275,57 @@ EXTRACT_GOOGLE_AI_JS = r'''
 (scanRefusal) => {
     const turns = document.querySelectorAll('[data-subtree="aimc"], .Zkbeff');
     if (!turns.length) {
-        return { raw: scanRefusal ? scanPageRefusal() : '', isGenerating: false };
+        return { raw: scanRefusal ? scanPageRefusal() : '', isGenerating: false,
+                 genReasons: [], stopVisible: false };
     }
     const lastTurn = turns[turns.length - 1];
     const contentRoot = lastTurn.querySelector('[data-container-id="main-col"]') || lastTurn;
 
-    // 1. 检测网页是否仍在思考/输出：停止按钮、流式属性、进度条、思考中的加载动画
-    const stopBtn = document.querySelector(
-        'button[aria-label*="停止"], button[aria-label*="Stop"], button[data-testid="stop-button"], '
-        + '[data-xid*="stop-button"], [data-xid*="stop"]'
-    );
-    const busyNode = lastTurn.querySelector('[aria-busy="true"], [data-is-streaming="true"]');
-    let isGenerating = Boolean((stopBtn && stopBtn.offsetParent !== null) || busyNode);
-
-    // 页面“正在思考”时可能只显示三个点的加载动画（没有正文、停止按钮也可能换了一套 dom），
-    // 这些可见的加载/进度标记同样视为仍在生成，绝不能当成本轮已经结束。
-    if (!isGenerating) {
-        try {
-            const loadingSel = [
-                '[role="progressbar"]',
-                '[aria-busy="true"]',
-                '[data-is-streaming="true"]',
-                '[aria-label*="正在思考"]', '[aria-label*="正在生成"]', '[aria-label*="生成中"]',
-                '[aria-label*="Thinking"]', '[aria-label*="Generating"]',
-                '[aria-label*="Loading"]', '[aria-label*="加载中"]'
-            ].join(', ');
-            for (const node of document.querySelectorAll(loadingSel)) {
-                if (node.offsetParent !== null || node.getClientRects().length > 0) {
-                    isGenerating = true;
-                    break;
-                }
-            }
-        } catch (e) { /* 选择器异常不影响主流程 */ }
+    // 统一的“可见”判断：offsetParent 对 position:fixed / visibility:hidden / opacity:0 都不可靠，
+    // 页面里残留的隐藏节点不能再被当成“正在生成”。
+    function isVisible(el) {
+        if (!el || !el.getClientRects || el.getClientRects().length === 0) return false;
+        const st = window.getComputedStyle(el);
+        if (!st) return false;
+        if (st.display === 'none' || st.visibility === 'hidden') return false;
+        if (parseFloat(st.opacity || '1') === 0) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        if (rect.bottom <= 0 || rect.right <= 0) return false;
+        const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        if (vw && vh && (rect.top >= vh || rect.left >= vw)) return false;
+        return true;
     }
+    function firstVisible(root, selector) {
+        try {
+            for (const node of root.querySelectorAll(selector)) {
+                if (isVisible(node)) return node;
+            }
+        } catch (e) { /* 选择器异常不影响 */ }
+        return null;
+    }
+
+    // 1. 检测网页是否仍在思考/输出：只认可见的停止按钮、可见的流式/加载标记
+    const stopSel = 'button[aria-label*="停止"], button[aria-label*="Stop"], button[data-testid="stop-button"], '
+        + '[data-xid*="stop-button"], button[data-xid*="stop"]';
+    const stopBtn = firstVisible(document, stopSel);
+    const busyNode = firstVisible(lastTurn, '[aria-busy="true"], [data-is-streaming="true"]');
+    const loadingSel = [
+        '[role="progressbar"]',
+        '[aria-busy="true"]',
+        '[data-is-streaming="true"]',
+        '[aria-label*="正在思考"]', '[aria-label*="正在生成"]', '[aria-label*="生成中"]',
+        '[aria-label*="Thinking"]', '[aria-label*="Generating"]',
+        '[aria-label*="Loading"]', '[aria-label*="加载中"]'
+    ].join(', ');
+    // 加载/进度标记只在本轮回复节点内找，避免把页面其他地方的加载动画误当成模型仍在输出
+    const loadingNode = firstVisible(lastTurn, loadingSel);
+    const genReasons = [];
+    if (stopBtn) genReasons.push('停止按钮');
+    if (busyNode) genReasons.push('流式状态');
+    if (loadingNode) genReasons.push('加载指示');
+    let isGenerating = genReasons.length > 0;
 
     // 2. 递归提取纯净文本（屏蔽交互按钮、SVG、引用角标及提示噪声）
     function extractPureText(node) {
@@ -315,6 +338,16 @@ EXTRACT_GOOGLE_AI_JS = r'''
         if (node.getAttribute('aria-live') === 'polite') return '';
         if (node.getAttribute('aria-hidden') === 'true') return '';
         if (node.classList && (node.classList.contains('v4bSkd') || node.classList.contains('zkL70c'))) return '';
+
+        // Google AI Mode 的代码块容器里还包含语言标签、复制按钮、底部提示等界面元素，
+        // 这些文字会随语言/地区变化，不能靠文案匹配。整块只取 <pre> 里的代码，其余跳过。
+        const cls = typeof node.className === 'string' ? node.className : '';
+        if (cls.indexOf('aiModeUiCodeBlock') !== -1) {
+            const pre = node.querySelector('pre');
+            if (!pre) return '';
+            const codeInPre = pre.querySelector('code');
+            return '\n' + (codeInPre ? codeInPre.innerText : pre.innerText) + '\n';
+        }
 
         // 若模型将 JSON 输出在 <pre><code> 中，直接取 code 内部原始文本，免疫头部语言栏和复制按钮干扰
         if (tag === 'PRE') {
@@ -333,7 +366,7 @@ EXTRACT_GOOGLE_AI_JS = r'''
     }
 
     let raw = extractPureText(contentRoot);
-    raw = raw.replace(/请谨慎使用此类代码。?|将代码文本复制到剪贴板。?/g, '').trim();
+    raw = raw.trim();
 
     // 最后一条回复正文如果只有“...”/“…”占位（思考中），也按仍在生成处理
     // （只在整条正文就是省略号时才算，避免正常回答里恰好有省略号被误判）
@@ -343,6 +376,7 @@ EXTRACT_GOOGLE_AI_JS = r'''
             if (probe === '...' || probe === '…' || probe === '•••'
                 || /^(?:正在)?(?:思考中?|生成中?|搜索中?|Thinking|Generating|Searching)(?:[.。…·]*)$/i.test(probe)) {
                 isGenerating = true;
+                genReasons.push('占位提示');
             }
         } catch (e) { /* 占位识别失败不影响主流程 */ }
     }
@@ -359,7 +393,8 @@ EXTRACT_GOOGLE_AI_JS = r'''
     }
 
     // 4. 定界符/大括号的选取放到 Python 端统一做（支持多个信封时取最外层）
-    return { raw: raw, isGenerating: isGenerating, refusalCount: refusalCount, refusalText: refusalText };
+    return { raw: raw, isGenerating: isGenerating, genReasons: genReasons,
+             stopVisible: Boolean(stopBtn), refusalCount: refusalCount, refusalText: refusalText };
 }
 '''
 # ================= 结构化信封校验与提取工具 =================
@@ -496,110 +531,26 @@ def _read_input_state(page) -> dict:
     return {"length": -1, "newlines": -1, "lenNoNl": -1, "head": "", "tail": "", "tab": ""}
 
 
-def _input_matches(state: dict, text: str) -> bool:
-    """输入框里到底有没有我们这段文本。
-
-    页面上的富文本输入框会自己镜像/重排内容（长度经常对不上），所以按“首尾片段”比对，
-    只要开头和结尾都能对上就认为写进去了；换行被吞但内容一致也算通过。
-    """
-    length = state.get("length")
-    want_lines = text.count("\n")
-    if length == len(text):
-        if not want_lines or state.get("newlines", 0) >= want_lines:
-            return True
-        # 换行被吞成空格/被去掉
-        if state.get("lenNoNl") == len(text) - want_lines:
-            return True
-
-    head = (state.get("head") or "").strip()
-    tail = (state.get("tail") or "").strip()
-    probe_head = text.strip()[:40]
-    probe_tail = text.strip()[-40:] if len(text.strip()) > 40 else ""
-
-    if probe_head and head and probe_head in head:
-        if not probe_tail or probe_tail in tail:
-            return True
-    return False
-
-
-SEND_BUTTON_STATE_SELECTOR = (
-    '[data-xid="input-plate-send-button"], [data-xid="input-plate-voice-send-button"], '
-    'button[aria-label="发送"]:not([data-xid]), button[aria-label="Send"]:not([data-xid])'
-)
-
-
-def _composer_armed(page) -> bool:
-    """发送按钮是否已启用（页面把内容真正记进 state 后会启用；读不到按钮就当已启用）"""
-    try:
-        loc = page.locator(SEND_BUTTON_STATE_SELECTOR)
-        if loc.count() == 0:
-            return True
-        return not loc.last.is_disabled()
-    except Exception:
-        return True
-
-
-def _keyboard_write(page, input_el, text: str) -> None:
-    """用真实键盘输入把内容写进去（走 beforeinput/input，React 一定收得到）"""
-    try:
-        input_el.click()
-        page.keyboard.press("Control+A")
-        page.keyboard.press("Delete")
-    except Exception:
-        pass
-    page.keyboard.insert_text(text)
-
-
 def set_input_value(page, text: str, input_el=None):
-    """把 text 写进输入框；contenteditable 会用 execCommand/<br> 保留换行，失败时用 Playwright 兜底
+    """把 text 写进输入框；contenteditable 会用 execCommand/<br> 保留换行
 
-    除了“文字在不在”，还看发送按钮是否被点亮——页面没真正接收内容时按钮会一直是灰的，
-    这时按回车也没用，必须改用真实键盘输入。
+    不再回读输入框比较内容是否与预期一致（网页富文本输入框会镜像重排内容，这种比较会误报）。
+    只要 JS 写入后输入框不是空的就直接交给发送流程；完全没写进去时才用 fill() 兜底。
     """
     info = page.evaluate(SET_VALUE_JS, text) or {}
-    if isinstance(info, dict) and _input_matches(info, text) and _composer_armed(page):
+    if isinstance(info, dict) and (info.get("length") or 0) > 0:
         return
 
     if input_el is not None:
-        # 兜底 1：Playwright fill（对 contenteditable 也能正确保留换行）
-        try:
-            input_el.fill(text)
-        except Exception:
-            pass
-        if _input_matches(_read_input_state(page), text) and _composer_armed(page):
-            print("[info] 已通过 fill() 写入输入框")
-            return
-
-        # 兜底 2：真实键盘输入（insert_text 走输入法路径，页面一定收得到，也保留 \n）
-        try:
-            _keyboard_write(page, input_el, text)
-        except Exception as e:
-            print(f"[警告] 键盘写入失败：{type(e).__name__}: {e}")
-        if _input_matches(_read_input_state(page), text) and _composer_armed(page):
-            print("[info] 已通过键盘输入写入输入框（JS 注入未被页面接受）")
-            return
-
-    # 键盘路径会先清空输入框；万一插入失败就再补一次 fill，避免把内容搞丢
-    state = _read_input_state(page)
-    if state.get("length") in (0, -1) and input_el is not None:
         try:
             input_el.fill(text)
             page.wait_for_timeout(200)
-            state = _read_input_state(page)
         except Exception:
             pass
 
-    # 到这里说明三种写入方式都没能和文本完全对上：不再抛错（富文本输入框的镜像/重排会造成
-    # 长度对不上），只要输入框里不是空的就继续发；真发不出去会有“没有新回复节点”的明确报错。
-    got_len = state.get("length")
-    got_nl = state.get("newlines", 0)
-    want_nl = text.count("\n")
-    if got_len in (0, -1):
-        raise RuntimeError(f"输入框没写进去（读到 {got_len} 个字符）")
-    print(
-        f"[警告] 输入框内容与预期不完全一致（期望 {len(text)} 字/{want_nl} 换行，"
-        f"实际 {got_len} 字/{got_nl} 换行），仍按现有内容发送"
-    )
+    state = _read_input_state(page)
+    if state.get("length") in (0, -1):
+        raise RuntimeError(f"输入框没写进去（读到 {state.get('length')} 个字符）")
 
 
 # ================= 信封定位（多个信封时取最外层） =================
@@ -680,19 +631,25 @@ def extract_structured_state(page, scan_refusal: bool = False) -> dict:
                 raw = str(raw)
             raw = _sanitize_raw_text(raw)
             is_generating = bool(res.get("isGenerating"))
+            reasons = res.get("genReasons") or []
+            if not isinstance(reasons, list):
+                reasons = []
+            reasons = [str(item) for item in reasons if str(item).strip()]
             body = extract_json_envelope_text(raw)
             return {
                 "raw": raw,
                 "jsonBody": body,
                 "isComplete": bool(body) and (END_TAG in raw or not is_generating),
                 "isGenerating": is_generating,
+                "genReasons": reasons,
+                "stopVisible": bool(res.get("stopVisible")),
                 "refusalCount": int(res.get("refusalCount") or 0),
                 "refusalText": (res.get("refusalText") or "").strip(),
             }
     except Exception:
         pass
     return {"raw": "", "jsonBody": "", "isComplete": False, "isGenerating": False,
-            "refusalCount": 0, "refusalText": ""}
+            "genReasons": [], "stopVisible": False, "refusalCount": 0, "refusalText": ""}
 
 
 def extract_reply_content(page) -> str:
@@ -1027,6 +984,9 @@ def _wait_for_reply(page, before_count: int, timeout_s: int = REPLY_TIMEOUT, exp
     deadline = started_at + timeout_s
     last_raw, stable_rounds, first_seen = "", 0, False
     generating_since = None
+    gen_raw = None
+    gen_stable_since = None
+    gen_stall_released = False
 
     stall_limit = STALL_ROUNDS_JSON if expect_json else STALL_ROUNDS_TEXT
     scan = True  # 首轮先扫一次页面，记录历史拒答基线
@@ -1041,12 +1001,40 @@ def _wait_for_reply(page, before_count: int, timeout_s: int = REPLY_TIMEOUT, exp
         scan = no_new_turn or not raw
         generating = bool(state.get("isGenerating"))
 
+        # 有些页面会在生成结束后残留 aria-busy / 加载动画，只靠 isGenerating 会永远等下去。
+        # 如果正文已经稳定、没有可见停止按钮、也不是“...”占位，就按生成结束处理。
+        reasons = state.get("genReasons") or []
+        now = time.time()
+        if raw:
+            if raw != gen_raw:
+                gen_raw = raw
+                gen_stable_since = now
+                gen_stall_released = False
+        else:
+            gen_raw = raw
+            gen_stable_since = None
+            gen_stall_released = False
+
+        if (generating and raw and not state.get("stopVisible")
+                and "占位提示" not in reasons
+                and gen_stable_since is not None
+                and now - gen_stable_since > GEN_STALL_SECONDS):
+            if not gen_stall_released:
+                print(f"[info] 正文已稳定 {int(now - gen_stable_since)}s 且没有可见停止按钮，"
+                      "按生成结束处理（不再等待残留的思考状态）")
+                gen_stall_released = True
+            generating = False
+            generating_since = None
+        elif not generating:
+            gen_stall_released = False
+
         # 记录/清除“生成中”状态，用于延长等待和防止误判
         if generating:
             if generating_since is None:
-                generating_since = time.time()
-                print("[info] 页面仍在思考/生成中（三个点/停止按钮可见），继续等待，不追加格式纠正...")
-            elif time.time() - generating_since > MAX_GENERATION_WAIT:
+                generating_since = now
+                reason_txt = "、".join(str(item) for item in reasons) or "未知"
+                print(f"[info] 页面仍在思考/生成中（检测到：{reason_txt}），继续等待，不追加格式纠正...")
+            elif now - generating_since > MAX_GENERATION_WAIT:
                 print(f"[警告] 生成状态持续超过 {MAX_GENERATION_WAIT}s，先按当前内容返回")
                 break
         else:
@@ -1196,19 +1184,42 @@ def _page_is_generating(page) -> bool:
 
 
 def _wait_until_not_generating(page, timeout_s: float = MAX_GENERATION_WAIT) -> bool:
-    """等到页面真正生成结束；返回 False 表示超时后仍在生成。"""
-    if not _page_is_generating(page):
+    """等到页面真正生成结束；返回 False 表示超时后仍在生成。
+
+    除了看 isGenerating，还看正文是否稳定、是否有可见停止按钮：页面残留的思考标记
+    不应让这里无限等待，否则会一直不做格式纠正。
+    """
+    state = extract_structured_state(page, scan_refusal=False)
+    if not state.get("isGenerating"):
         return True
     print("[info] 页面还在思考/生成中，先等它输出完，不会误判成格式错误去追问...")
     deadline = time.time() + timeout_s
+    last_raw = None
+    stable_since = None
     while time.time() < deadline:
         try:
             page.wait_for_timeout(800)
         except Exception:
             return False
-        if not _page_is_generating(page):
+        state = extract_structured_state(page, scan_refusal=False)
+        if not state.get("isGenerating"):
             print("[info] 思考/生成已结束，继续校验回复格式")
             return True
+        raw = state.get("raw", "")
+        reasons = state.get("genReasons") or []
+        now = time.time()
+        if raw:
+            if raw != last_raw:
+                last_raw = raw
+                stable_since = now
+            elif (stable_since is not None and "占位提示" not in reasons
+                    and not state.get("stopVisible")
+                    and now - stable_since > GEN_STALL_SECONDS):
+                print("[info] 正文已稳定且没有可见停止按钮，按生成结束处理")
+                return True
+        else:
+            last_raw = raw
+            stable_since = None
     print(f"[警告] 等待 {timeout_s}s 后页面仍在生成中")
     return False
 

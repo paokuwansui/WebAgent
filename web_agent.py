@@ -7,6 +7,7 @@
     python web_agent.py --new               # 全新会话：空 profile，需要重新登录
     python web_agent.py --no-persistent     # 关闭持久化：临时 profile，退出即删
     python web_agent.py --headless --port 8001
+    python web_agent.py --nogui --port 8001       # --nogui 与 --headless 同义
 """
 
 import argparse
@@ -40,7 +41,8 @@ API_KEY = os.environ.get("AGENT_API_KEY", "")
 INIT_HANDSHAKE_PROMPT = (
     "你好！你现在将作为一个专业的代码开发与系统分析助手，通过 API 网关接收用户的开发指令与上下文（有时会通过 .txt 附件发送完整上下文或工具说明）。"
     "请保持清晰、准确、严格遵循后续发送的系统规范与 JSON 信封输出格式；"
-    "JSON 信封会放在 ```json 代码块里发送，代码类内容优先用 base64 字段传输以避免网页吞掉空格和星号。"
+    "JSON 信封会放在 ```json 代码块里发送；代码、命令、文件内容直接写成正常的 JSON 字符串并正确转义即可，"
+    "base64 仅在特殊情况下作兜底。注意代码块有长度上限，超长内容要拆成多段输出。"
     "注意：当输入框为空且只收到一个 .txt 附件时，请把附件内容当作完整提问直接阅读作答，不要反问或索要文字说明。"
     "现在请简短回复“已就绪”即可。"
 )
@@ -134,11 +136,14 @@ def format_tools_instruction(tools: list) -> str:
         '4. **转义铁律（最容易出错，必须逐字照做）**：JSON 字符串里的双引号必须写成 \\"（反斜杠 + 双引号），换行写成 \\n，反斜杠写成 \\\\。'
         '正确示例：{"name": "bash", "arguments": {"command": "printf \\"hello\\" > a.txt"}}；'
         '错误示例：{"command": "printf "hello" > a.txt"}（裸引号会让整个 JSON 失效，调用将被丢弃）。\n'
-        '5. 【无损传输】凡是包含 Python/shell 代码、缩进、连续空格、星号 *、下划线 _、反引号、反斜杠的字符串，'
-        '**必须**改用 base64 字段传输：把内容按 UTF-8 base64 编码后写成 {"name": "bash", "arguments": {"command_b64": "<base64>"}}，'
-        '其它工具同理（如 write/edit 用 "content_b64" / "old_string_b64" / "new_string_b64"）；'
-        '顶层纯文本字段也可以写成 "content_b64"。'
-        'base64 只含 A-Z a-z 0-9 + / =，既不会有 JSON 转义问题，也不会被网页 Markdown 吞掉任何空格或星号，网关会自动解码后执行。'
+        '5. 【正常 JSON 即可，不必默认 base64】JSON 已经在 ```json 代码块里，连续空格、缩进、星号 *、下划线 _、反引号等都会原样保留，'
+        '所以代码、命令、文件内容可以直接写成普通 JSON 字符串，只要按规则 4 正确转义即可。'
+        '网关仍兼容 *_b64 字段（如 "command_b64" / "content_b64" / "old_string_b64" / "new_string_b64"），'
+        '但只建议在内容本身含三反引号、或引号/反斜杠/换行多到手工转义极易出错时作为兜底使用。\n'
+        '6. 【代码块长度上限】单个 ```json 代码块有长度上限，不能无限输出。代码或待写入的文件内容很长时，'
+        '必须拆成多段、分多次工具调用/多轮完成（例如先写入第一段，后续用追加方式写入剩余部分）；'
+        '每次只输出可控长度，绝不要把超长内容一次性塞进一个 JSON 代码块。'
+        'base64 只会让内容更长，不能绕过这个上限。'
     )
 
     if not tool_defs:
@@ -217,7 +222,11 @@ def extract_prompt_for_session(messages: list, tools: list) -> tuple:
         latest_msgs.insert(0, format_tools_instruction(tools))
         session_state["tools_hash"] = tools_str
     else:
-        latest_msgs.append(f"（请严格继续使用 {START_TAG} ... {END_TAG} JSON 信封格式回复）")
+        latest_msgs.append(
+            f"（请严格继续使用 {START_TAG} ... {END_TAG} JSON 信封格式回复；"
+            "JSON 放在 ```json 代码块里，代码/内容用正常 JSON 字符串即可；"
+            "代码块有长度上限，超长内容要分多段、分多次工具调用输出）"
+        )
 
     return "\n\n".join(latest_msgs), False
 
@@ -578,7 +587,8 @@ def parse_args(argv=None):
                         help="全新开启会话：新建空的浏览器 profile，不复用任何登录态与历史环境")
     parser.add_argument("--no-persistent", dest="no_persistent", action="store_true",
                         help="关闭持久化登录：每次启动用临时 profile，进程退出即删除")
-    parser.add_argument("--headless", action="store_true", help="无头模式运行浏览器")
+    parser.add_argument("--headless", "--nogui", dest="headless", action="store_true",
+                        help="无头模式运行浏览器（--nogui 与其同义）")
     parser.add_argument("--host", default="0.0.0.0", help="监听地址")
     parser.add_argument("--port", type=int, default=8000, help="监听端口")
     return parser.parse_args(argv)
